@@ -73,8 +73,35 @@
   <!-- Main Workspace -->
   <main class="max-w-[1600px] w-full mx-auto p-3 sm:p-4 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4">
 
-    <!-- Left Sidebar: Search & Route List -->
+    <!-- Left Sidebar: Nearest Finder, Search & Route List -->
     <aside class="lg:col-span-4 xl:col-span-3 flex flex-col gap-3">
+      <!-- Nearest Shuttle Finder (Street/Avenue Geocoding + Map Click + GPS) -->
+      <div class="bg-white border border-teal-200 rounded-xl p-3 shadow-sm space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="text-xs font-bold text-teal-900 flex items-center gap-1.5">
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 text-teal-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17.657 16.657L13.414 20.9a2 2 0 01-2.828 0l-4.243-4.243a8 8 0 1111.314 0z" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+            </svg>
+            <span>En Yakın Servisi Bul</span>
+          </h2>
+          <button id="clearNearestBtn" type="button" class="hidden text-[10px] font-semibold text-slate-500 hover:text-red-600 transition">Temizle</button>
+        </div>
+        <form id="streetForm" class="flex items-center gap-1.5">
+          <input id="streetInput" type="text" placeholder="Sokak, cadde veya mahalle yazın..." class="flex-1 min-w-0 px-2.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white transition" />
+          <button id="streetSearchBtn" type="submit" class="shrink-0 px-3 py-2 text-xs font-semibold bg-teal-700 hover:bg-teal-800 text-white rounded-lg transition">Bul</button>
+        </form>
+        <div class="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+          <span>Veya haritada bir noktaya tıklayın</span>
+          <button id="gpsBtn" type="button" class="inline-flex items-center gap-1 font-semibold text-teal-700 hover:underline shrink-0">
+            Konumumu Kullan
+          </button>
+        </div>
+        <div id="nearestStatus" class="hidden text-[11px] text-slate-600"></div>
+        <div id="nearestChoices" class="hidden space-y-1"></div>
+        <div id="nearestResults" class="hidden space-y-1.5 pt-1 border-t border-slate-100"></div>
+      </div>
+
       <div class="bg-white border border-slate-200 rounded-xl flex flex-col overflow-hidden shadow-sm">
         <div class="p-3 border-b border-slate-200 space-y-2.5">
           <div class="relative">
@@ -157,6 +184,9 @@
     const routes = ROUTES.map(r => ({ ...r, visible: false }));
     let selectedRouteId = null;
     let routeLayers = {};
+    let nearestLayer = null;
+    let userPinLatLng = null;
+    let userPinLabel = '';
 
     const map = L.map('map', { zoomControl: true }).setView([41.04, 29.08], 11);
 
@@ -328,6 +358,233 @@
       if (g && g.getBounds().isValid()) map.fitBounds(g.getBounds(), { padding: [40, 40] });
     }
 
+    function haversineMeters(lat1, lon1, lat2, lon2) {
+      const R = 6371000;
+      const toRad = d => (d * Math.PI) / 180;
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+      return 2 * R * Math.asin(Math.sqrt(a));
+    }
+
+    function closestPointOnSegment(pLat, pLon, aLat, aLon, bLat, bLon) {
+      const cosLat = Math.cos((pLat * Math.PI) / 180);
+      const px = pLon * cosLat, py = pLat;
+      const ax = aLon * cosLat, ay = aLat;
+      const bx = bLon * cosLat, by = bLat;
+      const dx = bx - ax, dy = by - ay;
+      let t = 0;
+      const lenSq = dx * dx + dy * dy;
+      if (lenSq > 0) {
+        t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+      }
+      const cLat = aLat + t * (bLat - aLat);
+      const cLon = aLon + t * (bLon - aLon);
+      return { lat: cLat, lon: cLon, distM: haversineMeters(pLat, pLon, cLat, cLon) };
+    }
+
+    function findNearestRoutes(lat, lon, topN = 5) {
+      const ranked = [];
+      for (const r of routes) {
+        let best = { distM: Infinity, lat: lat, lon: lon };
+        for (const line of (r.lines || [])) {
+          for (let i = 0; i < line.length - 1; i++) {
+            const c = closestPointOnSegment(lat, lon, line[i][0], line[i][1], line[i + 1][0], line[i + 1][1]);
+            if (c.distM < best.distM) best = c;
+          }
+        }
+        if (Number.isFinite(best.distM)) {
+          ranked.push({ route: r, distM: best.distM, snapLat: best.lat, snapLon: best.lon });
+        }
+      }
+      ranked.sort((a, b) => a.distM - b.distM);
+      return ranked.slice(0, topN);
+    }
+
+    function formatDist(m) {
+      if (m < 1000) return `${Math.round(m)} m`;
+      return `${(m / 1000).toFixed(2).replace('.', ',')} km`;
+    }
+
+    function clearNearestVisuals() {
+      if (nearestLayer) {
+        map.removeLayer(nearestLayer);
+        nearestLayer = null;
+      }
+      userPinLatLng = null;
+      userPinLabel = '';
+      document.getElementById('nearestResults').classList.add('hidden');
+      document.getElementById('nearestResults').innerHTML = '';
+      document.getElementById('nearestChoices').classList.add('hidden');
+      document.getElementById('nearestChoices').innerHTML = '';
+      document.getElementById('nearestStatus').classList.add('hidden');
+      document.getElementById('clearNearestBtn').classList.add('hidden');
+    }
+
+    function showNearestForPoint(lat, lon, label) {
+      userPinLatLng = [lat, lon];
+      userPinLabel = label || 'Seçilen Nokta';
+
+      const top = findNearestRoutes(lat, lon, 5);
+      const statusEl = document.getElementById('nearestStatus');
+      const resEl = document.getElementById('nearestResults');
+      const clearBtn = document.getElementById('clearNearestBtn');
+      clearBtn.classList.remove('hidden');
+
+      if (top.length === 0) {
+        statusEl.textContent = 'Yakında güzergah bulunamadı.';
+        statusEl.classList.remove('hidden');
+        return;
+      }
+
+      const best = top[0];
+      // Show only the nearest route cleanly on the map
+      routes.forEach(r => r.visible = (r.id === best.route.id));
+      selectedRouteId = best.route.id;
+      syncMapLayers();
+      renderKpis();
+      renderSidebar();
+      renderDetail();
+
+      if (nearestLayer) map.removeLayer(nearestLayer);
+      nearestLayer = L.featureGroup();
+
+      const userPin = L.circleMarker([lat, lon], {
+        radius: 8,
+        fillColor: '#dc2626',
+        color: '#ffffff',
+        weight: 2.5,
+        fillOpacity: 1
+      }).bindPopup(`<div class="text-xs"><strong>${escapeHtml(userPinLabel)}</strong><br/>En yakın servis: ${escapeHtml(best.route.name)} (${formatDist(best.distM)})</div>`);
+
+      const snapPin = L.circleMarker([best.snapLat, best.snapLon], {
+        radius: 6,
+        fillColor: '#0f766e',
+        color: '#ffffff',
+        weight: 2,
+        fillOpacity: 1
+      }).bindPopup(`<div class="text-xs"><strong>En yakın geçiş noktası</strong><br/>${formatDist(best.distM)} yürüyüş mesafesi</div>`);
+
+      const walkLine = L.polyline([[lat, lon], [best.snapLat, best.snapLon]], {
+        color: '#dc2626',
+        weight: 3,
+        dashArray: '6, 6',
+        opacity: 0.9
+      });
+
+      nearestLayer.addLayer(walkLine).addLayer(userPin).addLayer(snapPin).addTo(map);
+      userPin.openPopup();
+
+      const bounds = L.latLngBounds([[lat, lon], [best.snapLat, best.snapLon]]);
+      map.fitBounds(bounds, { padding: [70, 70], maxZoom: 15 });
+
+      statusEl.innerHTML = `<strong>${escapeHtml(userPinLabel)}</strong> için en yakın 5 servis:`;
+      statusEl.classList.remove('hidden');
+
+      resEl.innerHTML = top.map((item, idx) => {
+        const walkMin = Math.max(1, Math.round(item.distM / 80));
+        return `
+          <button type="button" class="nearest-pick w-full text-left p-2 rounded-lg border transition ${idx === 0 ? 'bg-teal-50 border-teal-200' : 'bg-slate-50 border-slate-100 hover:bg-slate-100'}" data-id="${item.route.id}" data-slat="${item.snapLat}" data-slon="${item.snapLon}" data-dist="${item.distM}">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-bold text-slate-900 truncate">${idx + 1}. ${escapeHtml(item.route.name)}</span>
+              <span class="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded ${idx === 0 ? 'bg-teal-700 text-white' : 'bg-white text-slate-700 border border-slate-200'}">${formatDist(item.distM)}</span>
+            </div>
+            <div class="text-[10px] text-slate-500 mt-0.5">Kuş uçuşu ~${formatDist(item.distM)} • Yaklaşık ${walkMin} dk yürüyüş</div>
+          </button>
+        `;
+      }).join('');
+      resEl.classList.remove('hidden');
+
+      resEl.querySelectorAll('.nearest-pick').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.id;
+          const slat = parseFloat(btn.dataset.slat);
+          const slon = parseFloat(btn.dataset.slon);
+          const distM = parseFloat(btn.dataset.dist);
+          const picked = routes.find(x => x.id === id);
+          if (!picked) return;
+          routes.forEach(r => r.visible = (r.id === id));
+          selectedRouteId = id;
+          syncMapLayers();
+          renderKpis();
+          renderSidebar();
+          renderDetail();
+
+          if (nearestLayer) map.removeLayer(nearestLayer);
+          nearestLayer = L.featureGroup();
+          const u = L.circleMarker([lat, lon], { radius: 8, fillColor: '#dc2626', color: '#fff', weight: 2.5, fillOpacity: 1 });
+          const sp = L.circleMarker([slat, slon], { radius: 6, fillColor: '#0f766e', color: '#fff', weight: 2, fillOpacity: 1 })
+            .bindPopup(`<div class="text-xs"><strong>${escapeHtml(picked.name)}</strong><br/>En yakın nokta: ${formatDist(distM)}</div>`);
+          const wl = L.polyline([[lat, lon], [slat, slon]], { color: '#dc2626', weight: 3, dashArray: '6, 6', opacity: 0.9 });
+          nearestLayer.addLayer(wl).addLayer(u).addLayer(sp).addTo(map);
+          sp.openPopup();
+          map.fitBounds(L.latLngBounds([[lat, lon], [slat, slon]]), { padding: [70, 70], maxZoom: 15 });
+        });
+      });
+    }
+
+    async function searchStreet(query) {
+      const q = (query || '').trim();
+      const statusEl = document.getElementById('nearestStatus');
+      const choicesEl = document.getElementById('nearestChoices');
+      const resEl = document.getElementById('nearestResults');
+      const btn = document.getElementById('streetSearchBtn');
+
+      if (!q) {
+        showToast('Lütfen bir sokak, cadde veya mahalle adı yazın.');
+        return;
+      }
+
+      choicesEl.classList.add('hidden');
+      choicesEl.innerHTML = '';
+      resEl.classList.add('hidden');
+      statusEl.textContent = 'Adres aranıyor...';
+      statusEl.classList.remove('hidden');
+      btn.disabled = true;
+      btn.textContent = '...';
+
+      try {
+        const searchQ = q.toLocaleLowerCase('tr-TR').includes('istanbul') || q.toLocaleLowerCase('tr-TR').includes('i̇stanbul') || q.toLocaleLowerCase('tr-TR').includes('kocaeli') || q.toLocaleLowerCase('tr-TR').includes('gebze') || q.toLocaleLowerCase('tr-TR').includes('izmit')
+          ? q
+          : `${q}, İstanbul`;
+        const url = `https://nominatim.openstreetmap.org/search?format=json&limit=4&countrycodes=tr&accept-language=tr&q=${encodeURIComponent(searchQ)}`;
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error('Arama başarısız');
+        const list = await resp.json();
+
+        if (!Array.isArray(list) || list.length === 0) {
+          statusEl.textContent = 'Adres bulunamadı. Mahalle veya ilçe adı ekleyip tekrar deneyin ya da doğrudan haritaya tıklayın.';
+          return;
+        }
+
+        if (list.length === 1) {
+          const item = list[0];
+          const shortLabel = item.display_name.split(',').slice(0, 3).join(', ');
+          showNearestForPoint(parseFloat(item.lat), parseFloat(item.lon), shortLabel);
+        } else {
+          statusEl.textContent = 'Birden fazla sonuç bulundu, birini seçin:';
+          choicesEl.innerHTML = list.map(item => {
+            const shortLabel = item.display_name.split(',').slice(0, 3).join(', ');
+            return `<button type="button" class="choice-btn w-full text-left px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-teal-50 border border-slate-200 text-[11px] text-slate-700 transition" data-lat="${item.lat}" data-lon="${item.lon}" data-label="${escapeHtml(shortLabel)}">${escapeHtml(shortLabel)}</button>`;
+          }).join('');
+          choicesEl.classList.remove('hidden');
+          choicesEl.querySelectorAll('.choice-btn').forEach(cb => {
+            cb.addEventListener('click', () => {
+              choicesEl.classList.add('hidden');
+              showNearestForPoint(parseFloat(cb.dataset.lat), parseFloat(cb.dataset.lon), cb.dataset.label);
+            });
+          });
+        }
+      } catch (err) {
+        statusEl.textContent = 'Şu an adres servisine ulaşılamadı. Harita üzerinde doğrudan sokağınıza tıklayarak en yakın servisi görebilirsiniz.';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Bul';
+      }
+    }
+
     function renderKpis() {
       document.getElementById('kpiTotal').textContent = routes.length;
       document.getElementById('kpiVisible').textContent = routes.filter(r => r.visible).length;
@@ -422,6 +679,39 @@
     }
 
     document.getElementById('searchInput').addEventListener('input', renderSidebar);
+
+    document.getElementById('streetForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      searchStreet(document.getElementById('streetInput').value);
+    });
+
+    document.getElementById('clearNearestBtn').addEventListener('click', () => {
+      document.getElementById('streetInput').value = '';
+      clearNearestVisuals();
+    });
+
+    document.getElementById('gpsBtn').addEventListener('click', () => {
+      if (!navigator.geolocation) {
+        showToast('Tarayıcınız konum özelliğini desteklemiyor.');
+        return;
+      }
+      const statusEl = document.getElementById('nearestStatus');
+      statusEl.textContent = 'Konumunuz alınıyor...';
+      statusEl.classList.remove('hidden');
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          showNearestForPoint(pos.coords.latitude, pos.coords.longitude, 'Mevcut Konumunuz');
+        },
+        () => {
+          statusEl.textContent = 'Konum izni alınamadı. Adres yazabilir veya haritaya tıklayabilirsiniz.';
+        },
+        { enableHighAccuracy: true, timeout: 8000 }
+      );
+    });
+
+    map.on('click', (e) => {
+      showNearestForPoint(e.latlng.lat, e.latlng.lng, 'Haritada Seçilen Nokta');
+    });
     document.getElementById('showAllBtn').addEventListener('click', () => {
       routes.forEach(r => r.visible = true);
       syncMapLayers();
